@@ -2,10 +2,26 @@
 
 All notable changes to this project are documented here.
 
-The project follows Semantic Versioning for the Skill. `PROJECT_MEMORY.md` has
-an independent schema version and is migrated only by explicit request.
+The project follows Semantic Versioning for the Skill.
 
 ## [Unreleased]
+
+## [0.4.0] - 2026-12-14
+
+- Start enabled projects with a bounded, optionally topic-specific brief.
+- Limit handoffs to useful unfinished work. Ignore outer whitespace on thread retries.
+- Skip history scans on unchanged reads and use indexed checks for incremental reads.
+- Preserve full reads, existing databases, historical revisions and per-key conflict checks.
+
+## [0.3.0] - 2026-10-20
+
+- Use concise shared SQLite notes as the default workflow.
+- Read only changed notes, with bounded pages and explicit cursors.
+- Save individual notes with transactions and per-key conflict checks.
+- Retain history for explicit search; add a short project AGENTS rule on init.
+- Stop loading legacy experiment, migration, and audit instructions by default.
+- No automatic conversion or modification of existing PROJECT_MEMORY.md files.
+
 
 ## [0.2.0] - 2026-09-04
 

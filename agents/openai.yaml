@@ -1,6 +1,6 @@
 interface:
   display_name: "Project Memory"
-  short_description: "跨会话维护单文件项目记忆、实验记录、版本状态与任务交接"
-  default_prompt: "Use $project-memory to take over the current project, read its durable state, and begin the requested work."
+  short_description: "按主题读取已启用的项目共享记忆，只保存影响后续工作的简短结论"
+  default_prompt: "Use $project-memory to resume this project's work from a brief of its existing shared notes."
 policy:
   allow_implicit_invocation: true

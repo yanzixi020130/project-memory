@@ -15,3 +15,7 @@ Thumbs.db
 *.tmp
 *.lock
 
+# Local memory and opt-in instructions for this checkout
+.project-memory.sqlite3*
+/PROJECT_MEMORY.md
+/AGENTS.md
