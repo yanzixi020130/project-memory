@@ -1,6 +1,6 @@
 interface:
   display_name: "Project Memory"
-  short_description: "按主题读取已启用的项目共享记忆，只保存影响后续工作的简短结论"
-  default_prompt: "Use $project-memory to resume this project's work from a brief of its existing shared notes."
+  short_description: "独立管理项目记忆，开工时参考相关经验，结项时提炼可复用的做法"
+  default_prompt: "Use $project-memory for the target project's current phase. Keep ordinary work local."
 policy:
   allow_implicit_invocation: true

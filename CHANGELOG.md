@@ -6,6 +6,14 @@ The project follows Semantic Versioning for the Skill.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-29
+
+- Add explicit parent and child roots with independent local memory and fail-closed routing.
+- Look up relevant standards, lessons and archives once at kickoff or on explicit request.
+- Guide Codex through project wrap-up and publish only the curated summary and lessons.
+- Track evidence by project, reconcile revisions atomically and reuse archives on reopening.
+- Keep existing single-root databases and Markdown workflows unchanged.
+
 ## [0.4.0] - 2026-12-14
 
 - Start enabled projects with a bounded, optionally topic-specific brief.

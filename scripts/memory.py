@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -10,13 +12,12 @@ import sqlite3
 import sys
 
 
-DATABASE = ".project-memory.sqlite3"
-RULE = """<!-- project-memory -->
-For substantive work, use $project-memory at the project root. Start with a
-brief, then read changes. Save only new decisions, reusable results or a
-necessary handoff. Skip routine progress and unchanged state.
-<!-- /project-memory -->
-"""
+if __package__:
+    from . import memory_scope as scope
+else:
+    import memory_scope as scope
+
+
 LATEST = "SELECT MAX(revision) FROM changes GROUP BY key"
 MATCH = "(instr(lower(text),lower(?))>0 OR instr(lower(key),lower(?))>0)"
 
@@ -25,49 +26,13 @@ def compact(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def root_for(start: Path, create: bool) -> Path:
-    start = start.resolve()
-    if not start.is_dir():
-        raise ValueError("Project root must be an existing directory.")
-    owners = [p for p in (start, *start.parents) if (p / DATABASE).exists()]
-    if len(owners) > 1:
-        raise ValueError("Multiple ancestor memories found; resolve project ownership first.")
-    if owners:
-        return owners[0]
-    if create:
-        return start
-    raise ValueError("Memory not initialized. Run init with an explicit --root.")
-
-
-def initialize(db, root):
-    db.execute("BEGIN IMMEDIATE")
-    db.execute("""CREATE TABLE IF NOT EXISTS changes (
-        revision INTEGER PRIMARY KEY AUTOINCREMENT,
-        key TEXT NOT NULL, text TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0
-    )""")
-    db.execute("CREATE INDEX IF NOT EXISTS by_key ON changes(key, revision)")
-    db.execute("PRAGMA user_version = 1")
-    # Serialize repeated initializations; append only our short rule.
-    rules = root / "AGENTS.override.md"
-    if not rules.exists():
-        rules = root / "AGENTS.md"
-    if rules.is_symlink():
-        raise ValueError("Refusing to edit linked project instructions.")
-    previous = rules.read_text(encoding="utf-8-sig") if rules.exists() else ""
-    if "<!-- project-memory -->" not in previous:
-        with rules.open("a", encoding="utf-8", newline="\n") as handle:
-            handle.write(("\n\n" if previous else "") + RULE)
-    db.commit()
-    return {"status": "ready", "root": str(root)}
-
-
-def current(db, key):
-    row = db.execute("SELECT * FROM changes WHERE key=? ORDER BY revision DESC LIMIT 1",
+def current(db, key, schema="main"):
+    row = db.execute(f"SELECT * FROM {schema}.changes WHERE key=? ORDER BY revision DESC LIMIT 1",
                      (key,)).fetchone()
     return dict(row) if row else {"revision": 0, "key": key, "text": "", "deleted": 1}
 
 
-def write_note(db, key, text, expected, deleted):
+def write_note(db, key, text, expected, deleted, schema="main", source_changed=False):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,79}", key):
         raise ValueError("Key must be 1-80 ASCII letters, digits, dots, underscores, slashes or hyphens.")
     if expected < 0:
@@ -76,16 +41,14 @@ def write_note(db, key, text, expected, deleted):
         text = text.strip()
     if not deleted and (not text.strip() or len(text) > 1000):
         raise ValueError("Keep each note nonempty and at most 1000 characters; link to detailed files.")
-    db.execute("BEGIN IMMEDIATE")
-    old = current(db, key)
+    old = current(db, key, schema)
     previous = old["text"].strip() if key.startswith("thread/") else old["text"]
-    if previous == text and old["deleted"] == deleted:
+    if previous == text and old["deleted"] == deleted and not source_changed:
         return {"status": "unchanged", "key": key, "revision": old["revision"]}, 0
     if old["revision"] != expected:
         return {"status": "conflict", "current": old}, 3
-    cursor = db.execute("INSERT INTO changes(key,text,deleted) VALUES(?,?,?)",
+    cursor = db.execute(f"INSERT INTO {schema}.changes(key,text,deleted) VALUES(?,?,?)",
                         (key, text, int(deleted)))
-    db.commit()
     return {"status": "saved", "key": key, "revision": cursor.lastrowid}, 0
 
 
@@ -190,11 +153,189 @@ def search(db, query, history, limit):
     return {"items": items, "history": history}
 
 
+def body_hash(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def source_info(db, item, full=False):
+    """Keep provenance out of the body and only expand it on exact lookup."""
+    if not item["key"].startswith("lessons/") or item.get("deleted"):
+        return
+    # A previous project cannot verify a later, substantively different conclusion.
+    params = body_hash(item["text"]), item["key"]
+    grades = dict(db.execute("""SELECT confidence,COUNT(*) FROM sources
+        WHERE body_hash=? AND key=? GROUP BY confidence""", params))
+    if full:
+        item["sources"] = [dict(r) for r in db.execute("""SELECT archive,confidence,
+            body_hash=? AS current FROM sources WHERE key=? ORDER BY archive""", params)]
+    item["confidence"] = ("multi-project" if grades.get("verified", 0) >= 2 else
+                          "verified" if "verified" in grades else
+                          "confirmed" if "confirmed" in grades else "provisional")
+
+
+def knowledge(db, topics, budget, starting):
+    """Rank only public, current knowledge. No parent cursor enters the child's stream."""
+    if budget < 1500 or len(topics) > 12 or any(not t.strip() for t in topics):
+        raise ValueError("Use up to 12 nonempty topics and a budget of at least 1500.")
+    terms = list(dict.fromkeys(t.strip().lower() for t in topics))
+    score = " + ".join([MATCH] * len(terms)) or ("0" if starting else "1")
+    rows = db.execute(f"""
+        SELECT revision, ({score}) AS relevance FROM changes
+        WHERE revision IN ({LATEST}) AND deleted=0 AND
+            (key='project' OR key GLOB 'standards/*' OR
+             (relevance>0 AND (key GLOB 'lessons/*' OR key GLOB 'projects/*')))
+        ORDER BY key='project' DESC, key GLOB 'standards/*' DESC,
+                 relevance DESC, key GLOB 'lessons/*' DESC, revision DESC
+    """, [term for term in terms for _ in range(2)])
+    result = {"status": "started" if starting else "reference", "items": [], "omitted": 0}
+    # Only expand top-ranked rows. Do not fetch provenance for hundreds of omitted notes.
+    remaining = budget - len(compact(result)) - 1
+    for revision, _ in rows:
+        item = dict(db.execute("SELECT key,text,revision FROM changes WHERE revision=?",
+                               (revision,)).fetchone())
+        source_info(db, item)
+        size = len(compact(item)) + bool(result["items"])
+        if size > remaining:
+            if item["key"] == "project":
+                raise ValueError("Parent project note exceeds budget. Increase --budget.")
+            result["omitted"] = 1 + sum(1 for _ in rows)
+            break
+        result["items"].append(item)
+        remaining -= size
+    while len(compact(result)) + 1 > budget:
+        result["items"].pop()
+        result["omitted"] += 1
+    return result
+
+
+def validate_close(data):
+    if not isinstance(data, dict) or set(data) - {"archive", "expect", "lessons"}:
+        raise ValueError("Expected archive, expect and optional lessons.")
+    lessons = data.get("lessons", [])
+    if not isinstance(lessons, list):
+        raise ValueError("lessons must be a list.")
+    seen = set()
+    for entry in lessons:
+        if not isinstance(entry, dict) or set(entry) != {"topic", "text", "expect", "confidence"}:
+            raise ValueError("Each lesson needs topic, text, expect and confidence.")
+        topic = entry["topic"]
+        if (not isinstance(topic, str) or len(topic) > 72 or
+                not re.fullmatch(r"[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*", topic)
+                or topic in seen):
+            raise ValueError("Use unique short lowercase topic names like dataset/grouping.")
+        seen.add(topic)
+        if entry["confidence"] not in ("verified", "confirmed", "provisional"):
+            raise ValueError("Invalid confidence. Multi-project evidence is computed from sources.")
+    for entry in [data, *lessons]:
+        body = entry.get("archive" if entry is data else "text")
+        if not isinstance(body, str) or not body.strip() or len(body) > 1000:
+            raise ValueError("Each body must be a nonempty summary of at most 1000 characters.")
+        if type(entry.get("expect")) is not int or entry["expect"] < 0:
+            raise ValueError("Include a nonnegative expect revision for every note.")
+
+
+def publish(db, root, info, data):
+    """One rollback-journal transaction for the archive, sources, notes and child phase."""
+    validate_close(data)
+    digest = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+    if info["phase"] == "closed" and info["last_close"] == digest:
+        return {"status": "closed", "changed": []}, 0
+    if info["phase"] != "active":
+        raise ValueError("Start or explicitly reopen this project before closing.")
+    p, marker = scope.parent_root(root, info["parent_uid"])
+    db.execute("ATTACH DATABASE ? AS hub", (scope.database_uri(p, "rw"),))
+    db.execute("BEGIN IMMEDIATE")
+    for schema in ("main", "hub"):
+        if db.execute(f"PRAGMA {schema}.journal_mode").fetchone()[0] not in ("delete", "truncate", "persist"):
+            raise ValueError("Atomic close requires SQLite rollback journals on both databases.")
+    parent = scope.project_info(db, p, marker, "hub")
+    if parent["uid"] != info["parent_uid"]:
+        raise ValueError("Child is bound to a different parent.")
+    phase = db.execute("SELECT phase,last_close FROM main.scope").fetchone()
+    if phase["phase"] == "closed" and phase["last_close"] == digest:
+        return {"status": "closed", "changed": []}, 0
+    if phase["phase"] != "active":
+        raise ValueError("Concurrent project closure. Check status.")
+    archive = info["archive_key"]
+    writes = [(archive, data["archive"], data["expect"], None)]
+    for lesson in data.get("lessons", []):
+        writes.append(("lessons/" + lesson["topic"], lesson["text"], lesson["expect"], lesson["confidence"]))
+    changed = []
+    for key, text, expected, grade in writes:
+        if grade:
+            duplicate = db.execute("""SELECT key FROM hub.changes WHERE deleted=0
+                AND revision IN (SELECT MAX(revision) FROM hub.changes GROUP BY key)
+                AND key GLOB 'lessons/*' AND key!=? AND text=?""", (key, text)).fetchone()
+            if duplicate:
+                return {"status": "conflict", "current": current(db, duplicate["key"], "hub")}, 3
+        source_changed = False
+        if grade:
+            source_changed = db.execute("""INSERT INTO hub.sources(key,archive,confidence,body_hash)
+                VALUES(?,?,?,?) ON CONFLICT(key,archive) DO UPDATE SET
+                confidence=excluded.confidence,body_hash=excluded.body_hash
+                WHERE confidence!=excluded.confidence OR body_hash!=excluded.body_hash""",
+                (key, archive, grade, body_hash(text))).rowcount > 0
+        result, code = write_note(db, key, text, expected, False, "hub", source_changed)
+        if code:
+            return result, code
+        if result["status"] == "saved":
+            changed.append(key)
+    db.execute("UPDATE main.scope SET phase='closed',last_close=?", (digest,))
+    db.commit()
+    return {"status": "closed", "changed": changed}, 0
+
+
+def lifecycle(db, root, info, args):
+    if args.command == "close":
+        raw = args.file.read_text(encoding="utf-8-sig") if args.file else sys.stdin.read()
+        return publish(db, root, info, json.loads(raw.lstrip("\ufeff")))
+    if args.command == "reopen":
+        db.execute("BEGIN IMMEDIATE")
+        if not db.execute("UPDATE scope SET phase='active' WHERE phase='closed'").rowcount:
+            raise ValueError("Only closed projects can be reopened.")
+        db.commit()
+        return {"status": "reopened"}, 0
+    starting = args.command == "start"
+    if starting:
+        db.execute("BEGIN IMMEDIATE")
+        phase = db.execute("SELECT phase FROM scope").fetchone()[0]
+        if phase != "ready":
+            return {"status": phase, "items": [], "omitted": 0}, 0
+    with closing(scope.read_parent(root, info["parent_uid"])) as parent:
+        parent.execute("BEGIN")
+        if not starting and args.key is not None:
+            if args.topics:
+                raise ValueError("Use either --key or topic words.")
+            result = current(parent, args.key)
+            source_info(parent, result, full=True)
+            return result, 0
+        result = knowledge(parent, args.topics, args.budget, starting)
+    if starting:
+        db.execute("UPDATE scope SET phase='active'")
+        db.commit()
+    return result, 0
+
+
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, help="Project root; otherwise discover from cwd.")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("init", help="Initialize at --root and append a short project rule.")
+    init = commands.add_parser("init", help="Initialize at --root. Defaults to classic shared memory.")
+    role = init.add_mutually_exclusive_group()
+    role.add_argument("--parent", dest="role", action="store_const", const="parent")
+    role.add_argument("--child", dest="role", action="store_const", const="child")
+    commands.add_parser("status", help="Show this project's local role, identity and phase.")
+    for name in ("start", "parent"):
+        lookup = commands.add_parser(name, help="First kickoff or one explicit read of the parent.")
+        lookup.add_argument("topics", nargs="*", help="Short terms for ranking related knowledge.")
+        lookup.add_argument("--budget", type=int, default=3000)
+        if name == "parent":
+            lookup.add_argument("--key", help="Get a specific parent key with its revision.")
+    close = commands.add_parser("close", help="Publish a reviewed project archive and optional lessons.")
+    payload = close.add_mutually_exclusive_group(required=True)
+    payload.add_argument("--stdin", action="store_true")
+    payload.add_argument("--file", type=Path)
+    commands.add_parser("reopen", help="Resume a completed project locally without a new kickoff.")
     summary = commands.add_parser("brief", help="One bounded handoff, optionally focused on a topic.")
     summary.add_argument("topic", nargs="?", help="Literal substring of a current key or note.")
     summary.add_argument("--budget", type=int, default=2000, help="Total JSON characters, including newline.")
@@ -231,19 +372,23 @@ def main():
         create = args.command == "init"
         if create and args.root is None:
             raise ValueError("init requires an explicit --root.")
-        root = root_for(args.root or Path.cwd(), create)
-        path = root / DATABASE
-        if path.is_symlink():
-            raise ValueError("Refusing a linked memory database.")
-        db = sqlite3.connect(path.as_uri() + ("?mode=rwc" if create else "?mode=rw"),
-                             uri=True, timeout=10)
+        role = getattr(args, "role", None)
+        root, marker = scope.locate(args.root or Path.cwd(), create, role)
+        parent_uid = scope.check_new_root(root, role) if create and role and not marker else None
+        writable = args.command in {"put", "forget", "start", "close", "reopen"}
+        mode = "rwc" if create and not marker else "rw" if writable else "ro"
+        db = sqlite3.connect(scope.database_uri(root, mode), uri=True, timeout=10)
         db.row_factory = sqlite3.Row
-        version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version != 1 and not (create and version == 0):
-            raise ValueError("Unsupported memory format; no automatic conversion is performed.")
+        info = (scope.initialize(db, root, role, marker, parent_uid) if create
+                else scope.project_info(db, root, marker))
         code = 0
-        if create:
-            result = initialize(db, root)
+        if create or args.command == "status":
+            info.pop("last_close", None)
+            result = {"status": "ready", **info}
+        elif args.command in {"start", "parent", "close", "reopen"}:
+            if info["role"] != "child":
+                raise ValueError("This operation requires an independent child project.")
+            result, code = lifecycle(db, root, info, args)
         elif args.command == "brief":
             result = brief(db, args.topic, args.budget)
         elif args.command == "read":
@@ -264,10 +409,15 @@ def main():
             text = "" if deleted else (
                 args.file.read_text(encoding="utf-8-sig") if args.file else
                 sys.stdin.read() if args.stdin else args.text)
+            db.execute("BEGIN IMMEDIATE")
             result, code = write_note(db, args.key, text, args.expect, deleted)
+            if not code:
+                if info["role"] == "parent" and deleted and args.key.startswith("lessons/"):
+                    db.execute("DELETE FROM sources WHERE key=?", (args.key,))
+                db.commit()
         print(compact(result))
         return code
-    except (ValueError, OSError, sqlite3.Error) as error:
+    except (ValueError, OSError, sqlite3.Error, RecursionError) as error:
         print(compact({"error": str(error)}))
         return 2
     finally:

@@ -42,7 +42,7 @@ class InitTests(unittest.TestCase):
             child.mkdir()
             result = run_script("init_project_memory.py", child, "--project-name", "Child")
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn(str(memory), result.stdout)
+            self.assertIn(str(memory.resolve()), result.stdout)
             self.assertFalse((child / "PROJECT_MEMORY.md").exists())
 
     def test_descendant_memory_blocks_initialization(self) -> None:
@@ -54,7 +54,7 @@ class InitTests(unittest.TestCase):
             conflict.write_text("conflict", encoding="utf-8")
             result = run_script("init_project_memory.py", root, "--project-name", "Total")
             self.assertEqual(result.returncode, 2)
-            self.assertIn(str(conflict), result.stderr)
+            self.assertIn(str(conflict.resolve()), result.stderr)
 
     def test_root_and_descendant_memory_are_reported_as_conflict(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -67,7 +67,7 @@ class InitTests(unittest.TestCase):
             child_memory.write_bytes(before)
             result = run_script("init_project_memory.py", root, "--project-name", "Total")
             self.assertEqual(result.returncode, 2)
-            self.assertIn(str(child_memory), result.stderr)
+            self.assertIn(str(child_memory.resolve()), result.stderr)
             self.assertEqual(memory.read_bytes(), before)
 
     def test_multilevel_descendant_memory_is_found(self) -> None:
@@ -79,7 +79,7 @@ class InitTests(unittest.TestCase):
             conflict.write_text("nested conflict", encoding="utf-8")
             result = run_script("init_project_memory.py", root, "--project-name", "Total")
             self.assertEqual(result.returncode, 2)
-            self.assertIn(str(conflict), result.stderr)
+            self.assertIn(str(conflict.resolve()), result.stderr)
 
     def test_initialization_does_not_scan_outside_total_root(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
